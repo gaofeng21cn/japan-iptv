@@ -7,10 +7,10 @@
 在播放器中添加远程 M3U 订阅，填入以下地址：
 
 ```text
-https://raw.githubusercontent.com/gaofeng21cn/japan-iptv/main/playlist.m3u
+https://dl.medopl.com/iptv/jp.m3u
 ```
 
-以 APTV 为例，添加远程 M3U 配置并保存后，即可查看频道列表。以后刷新这份配置就能获取最新列表，订阅地址始终保持不变。GitHub 提供播放列表文件，视频由各上游服务器直接传给播放器。
+以 APTV 为例，添加远程 M3U 配置并保存后，即可查看频道列表。以后刷新这份配置就能获取最新列表，订阅地址始终保持不变。播放列表与实时探测状态（`https://dl.medopl.com/iptv/status.json`、`https://dl.medopl.com/iptv/channels.json`）由 `opl-hub-hk` 边缘节点静态分发，视频流由各上游服务器直接传给播放器。
 
 订阅每天北京时间 **07:15** 自动检查并更新，无需人工审核。选源、换源和失败处理规则见下方的[全自动更新与发布](#全自动更新与发布)。
 
@@ -58,15 +58,13 @@ https://raw.githubusercontent.com/gaofeng21cn/japan-iptv/main/playlist.m3u
 
 自动检查确认的是视频可读取、可解码和读取速度，频道标签来自上游列表。它不鉴别节目画面、占位视频或中转广告，也不保证全天无中断；实际观看体验以播放器为准。
 
-### 全自动更新与发布
+### 全自动更新与零提交污染边缘发布
 
-GitHub Actions 每天北京时间 **07:15** 自动收集、检测和更新订阅，也可以随时手动触发。定时任务由 GitHub 调度，实际开始时间可能略有延迟。
+`opl-hub-hk`（`opl-japan-iptv.timer`）每天北京时间 **07:15** 通过 `opl-netfleet` 日本出口（`loc=JP` 强校验）自动收集、解码检测并原子更新边缘订阅，不再向 Git 仓库产生每日自动提交。
 
-每轮依次完成：收集已启用上游 → 匹配频道并去重 → 读取和解码视频 → 选择主备线路 → 生成订阅及频道表 → 自动发布。在线检测在 GitHub 托管环境中运行，不同网络的可用性和播放速度可能有所差异。
+每轮依次完成：同步主分支策略 → 校验日本出口（非 `JP` 出口直接中止并保留现有列表）→ 收集已启用上游 → 匹配频道并去重 → `ffprobe` + `ffmpeg` 连续两轮实际解码画面 → 选择主备线路 → 原子发布静态文件至 `https://dl.medopl.com/iptv/jp.m3u`、`https://dl.medopl.com/iptv/channels.json` 与 `https://dl.medopl.com/iptv/status.json`（`Cache-Control: public, max-age=300`）。
 
-检查完成后，工作流自动生成 `playlist.m3u` 和上面的频道表，将变化直接提交到 `main`，无需人工审核；没有变化就不提交。固定订阅地址始终不变，用户刷新订阅即可获取最新列表。
-
-如果全部候选都检查失败，工作流保留上一版订阅并标记失败，不发布空列表。每轮结果保存在 Actions 的检查报告中，保留 14 天；每次发布都有 Git 记录，必要时可以回退。
+可变失败计数与每轮检测报告保存在宿主机 `/var/lib/opl-iptv/`，与 Git 工作区彻底解耦；仓库仅维护检测代码、上游清单（`sources.json`）、选源策略（`automation.json`）与种子基线（`channels.json` / `playlist.m3u`）。如果全部候选都检查失败，脚本保留上一版线上订阅且不发布空列表。
 
 ## 参与维护
 
@@ -95,7 +93,10 @@ python3 scripts/maintain.py check
 # 完整自动选源，只生成报告
 python3 scripts/update.py --dry-run
 
-# 完整自动选源，更新本地订阅和频道表
+# 边缘零 Git 污染发布模式（将可变状态与静态产物写入外部目录）
+python3 scripts/update.py --site opl-hub-hk-jp --state-dir /var/lib/opl-iptv --output-dir /var/www/dl-static/iptv
+
+# 完整自动选源，更新本地种子基线和频道表
 python3 scripts/update.py
 
 # 单独生成订阅文件，并检查一致性
@@ -119,7 +120,7 @@ python3 -m unittest discover -s scripts -p 'test_*.py'
 
 本地线路检查默认直接连接上游；如需代理，可通过环境变量 `IPTV_HTTP_PROXY` 指定 HTTP 代理，`--site` 用于标记检测环境。上游 `audit` 使用 curl，其代理设置遵循 curl 的环境变量。报告对应运行检查时的网络环境，选源时应结合实际播放器的表现。
 
-在 [Update playlist automatically](https://github.com/gaofeng21cn/japan-iptv/actions/workflows/update.yml) 页面选择 **Run workflow** 可立即更新；勾选 `dry_run` 时只检查、不发布。结果位于运行页面的 `playlist-update-report` 附件中。工作流串行运行，推送冲突时停止发布，不覆盖他人提交。
+在 [Manual dry-run stream diagnostic](https://github.com/gaofeng21cn/japan-iptv/actions/workflows/update.yml) 页面选择 **Run workflow** 可随时执行只读干跑诊断（不修改仓库分支），诊断结果位于运行页面的 `playlist-diagnostic-report` 附件中。
 
 [Validate curated playlist](https://github.com/gaofeng21cn/japan-iptv/actions/workflows/check.yml) 在普通推送和 PR 时检查生成文件、维护脚本和已启用上游。自动更新也会在发布前运行脚本测试和生成一致性检查。
 

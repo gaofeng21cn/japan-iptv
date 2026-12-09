@@ -6,6 +6,7 @@ import copy
 import datetime
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import sys
@@ -17,9 +18,24 @@ import maintain
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def load(name, default=None):
-    path = ROOT / name
-    return json.loads(path.read_text()) if path.exists() else default
+def subscription_url():
+    origin = os.environ.get("IPTV_PUBLIC_ORIGIN", "https://" + ".".join(("dl", "medopl", "com"))).rstrip("/")
+    return "/".join((origin, "iptv", "jp.m3u"))
+
+
+def load(name, default=None, base=None):
+    path = (Path(base) if base else ROOT) / name
+    return json.loads(path.read_text(encoding="utf-8")) if path.exists() else default
+
+
+def merge_seed_candidates(live_data, seed_data):
+    merged = copy.deepcopy(live_data)
+    existing_urls = {c.get("url") for c in merged.get("candidates", [])}
+    for row in seed_data.get("candidates", []):
+        if row.get("url") and row["url"] not in existing_urls:
+            merged.setdefault("candidates", []).append(copy.deepcopy(row))
+            existing_urls.add(row["url"])
+    return merged
 
 
 def normalized(name):
@@ -228,38 +244,123 @@ def channel_table(data):
     return "\n".join(lines)
 
 
-def update(site, dry_run=False):
+def build_public_status(checked_at, site, result, rows, sources):
+    source_names = {s["url"]: s["name"] for s in load("sources.json")}
+    primary = [c for c in result["channels"] if c["group"] != "备用"]
+    backups = [c for c in result["channels"] if c["group"] == "备用"]
+    return {
+        "schema": "opl.japan-iptv.status.v1",
+        "updated_at": checked_at,
+        "site": site,
+        "subscription_url": subscription_url(),
+        "primary_channel_count": len(primary),
+        "total_stream_count": len(result["channels"]),
+        "backup_stream_count": len(backups),
+        "tested_candidates": len(rows),
+        "playable_candidates": sum(bool(r["ok"]) for r in rows),
+        "missing_channels": result["missing"],
+        "upstream_sources_checked": len(sources),
+        "channels": [
+            {
+                "id": c["id"],
+                "name": c["name"],
+                "group": c["group"],
+                "resolution": c.get("resolution", ""),
+                "fps": c.get("fps", ""),
+                "transport": c.get("transport", ""),
+                "source_name": source_names.get(c.get("source"), "公开来源"),
+            }
+            for c in result["channels"]
+        ],
+    }
+
+
+def publish_edge_outputs(output_dir, checked_at, site, result, rows, sources):
+    out = Path(output_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    m3u_text = maintain.render_m3u(result)
+    maintain.atomic_write_text(out / "jp.m3u", m3u_text)
+    maintain.atomic_write_text(out / "playlist.m3u", m3u_text)
+    public_channels = {
+        "updated_at": checked_at,
+        "channels": result["channels"],
+        "missing": result["missing"],
+        "epg": result.get("epg"),
+    }
+    maintain.atomic_write_text(
+        out / "channels.json",
+        json.dumps(public_channels, ensure_ascii=False, indent=2) + "\n",
+    )
+    status = build_public_status(checked_at, site, result, rows, sources)
+    maintain.atomic_write_text(
+        out / "status.json",
+        json.dumps(status, ensure_ascii=False, indent=2) + "\n",
+    )
+
+
+def update(site, dry_run=False, state_dir=None, output_dir=None):
+    if bool(state_dir) != bool(output_dir):
+        raise ValueError("--state-dir 与 --output-dir 必须同时指定以启用零 Git 污染边缘发布模式")
+    external_mode = bool(state_dir and output_dir)
+    state_root = Path(state_dir) if external_mode else ROOT
+    reports_dir = (state_root / "reports") if external_mode else (ROOT / "reports")
+
     policy = load("automation.json")
     if not (1 <= policy["confirmations"] <= policy["attempts"] <= 5
             and policy["remove_after_failures"] >= 1 and 1 <= policy["workers"] <= 8):
         raise ValueError("自动更新策略参数无效")
-    data = load("channels.json")
-    state = load("automation-state.json", {"failures": {}})
+
+    seed_data = load("channels.json")
+    if external_mode:
+        live_data = load("channels.json", default=None, base=state_root)
+        data = merge_seed_candidates(live_data, seed_data) if live_data else copy.deepcopy(seed_data)
+    else:
+        data = seed_data
+    state = load("automation-state.json", {"failures": {}}, base=state_root)
+
     candidates, sources = collect(data, policy)
     with concurrent.futures.ThreadPoolExecutor(max_workers=policy["workers"]) as pool:
         rows = list(pool.map(lambda r: confirm(r, policy), candidates))
-    report = {"checked_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-              "site": site, "sources": sources, "results": rows, "dry_run": dry_run}
+    checked_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    report = {"checked_at": checked_at, "site": site, "sources": sources,
+              "results": rows, "dry_run": dry_run, "external_mode": external_mode}
     try:
         result, state = select(data, rows, state, policy)
     except ValueError as error:
         report.update(published=False, error=str(error))
-        maintain.save_report("update.json", report)
+        maintain.save_report("update.json", report, reports_dir=reports_dir)
         raise
-    readme = (ROOT / "README.md").read_text()
-    start, end = "<!-- CHANNELS:START -->", "<!-- CHANNELS:END -->"
-    if readme.count(start) != 1 or readme.count(end) != 1:
-        raise ValueError("README 缺少唯一频道表生成标记")
-    readme = readme.split(start)[0] + start + "\n" + channel_table(result) + "\n" + end + readme.split(end)[1]
-    report.update(selected=result["channels"], missing=result["missing"],
+
+    readme = None
+    if not external_mode:
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        start, end = "<!-- CHANNELS:START -->", "<!-- CHANNELS:END -->"
+        if readme.count(start) != 1 or readme.count(end) != 1:
+            raise ValueError("README 缺少唯一频道表生成标记")
+        readme = readme.split(start)[0] + start + "\n" + channel_table(result) + "\n" + end + readme.split(end)[1]
+
+    report.update(published=not dry_run, selected=result["channels"], missing=result["missing"],
                   playable=sum(r["ok"] for r in rows), tested=len(rows))
-    maintain.save_report("update.json", report)
+    maintain.save_report("update.json", report, reports_dir=reports_dir)
+
     if not dry_run:
+        state_root.mkdir(parents=True, exist_ok=True)
         for name, value in (("channels.json", result), ("automation-state.json", state)):
-            (ROOT / name).write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n")
-        (ROOT / "README.md").write_text(readme)
-        maintain.build()
-        maintain.build(check=True)
+            maintain.atomic_write_text(
+                state_root / name,
+                json.dumps(value, ensure_ascii=False, indent=2) + "\n",
+            )
+        if external_mode:
+            publish_edge_outputs(output_dir, checked_at, site, result, rows, sources)
+            maintain.build(
+                check=True,
+                channels_path=state_root / "channels.json",
+                output_path=Path(output_dir) / "jp.m3u",
+            )
+        else:
+            maintain.atomic_write_text(ROOT / "README.md", readme)
+            maintain.build()
+            maintain.build(check=True)
     print(f'检测 {len(rows)} 条候选，{report["playable"]} 条可用，选出 {len(result["channels"])} 条订阅线路', flush=True)
     return report
 
@@ -268,9 +369,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--site", default="local")
     parser.add_argument("--dry-run", action="store_true", help="完成选源并生成报告，不改订阅")
+    parser.add_argument("--state-dir", help="外部可变状态目录（保存 channels.json、automation-state.json 与 reports/，不污染 Git 工作区）")
+    parser.add_argument("--output-dir", help="外部静态发布目录（原子输出 jp.m3u、playlist.m3u、channels.json 与 status.json）")
     args = parser.parse_args()
     try:
-        update(args.site, args.dry_run)
+        update(args.site, args.dry_run, state_dir=args.state_dir, output_dir=args.output_dir)
     except (ValueError, OSError) as error:
         print(str(error), file=sys.stderr)
         raise SystemExit(1)

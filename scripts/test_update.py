@@ -99,6 +99,10 @@ class Selection(unittest.TestCase):
         with patch.object(maintain, "probe", return_value=result):
             self.assertFalse(update.probe_auto({"transport": "hls"})["ok"])
 
+    def test_state_and_output_dirs_must_be_paired(self):
+        with self.assertRaisesRegex(ValueError, "必须同时指定"):
+            update.update("fixture", state_dir="/tmp/only-state")
+
 
 class EndToEnd(unittest.TestCase):
     @classmethod
@@ -178,6 +182,36 @@ class EndToEnd(unittest.TestCase):
             self.assertIn("After", (root / "README.md").read_text())
             report = json.loads((root / "reports/update.json").read_text())
             self.assertEqual(len(report["sources"]), 1)
+
+    def test_external_edge_publish_leaves_git_working_tree_untouched(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            repo = base / "repo"
+            state_dir = base / "state"
+            out_dir = base / "static-iptv"
+            repo.mkdir()
+            shutil.copy(update.ROOT / "automation.json", repo / "automation.json")
+            source = f"http://127.0.0.1:{self.server.server_port}/list.m3u"
+            (repo / "sources.json").write_text(json.dumps([
+                {"name": "fixture", "url": source, "enabled": True},
+            ]))
+            (repo / "channels.json").write_text(json.dumps({"channels": [], "candidates": []}))
+            (repo / "README.md").write_text("Immutable README\n")
+            before_files = {p.name: p.read_bytes() for p in repo.iterdir() if p.is_file()}
+
+            with patch.object(update, "ROOT", repo), patch.object(maintain, "ROOT", repo), \
+                 patch.dict("os.environ", {"IPTV_HTTP_PROXY": ""}), redirect_stdout(io.StringIO()):
+                update.update("opl-hub-hk-jp", state_dir=state_dir, output_dir=out_dir)
+
+            after_files = {p.name: p.read_bytes() for p in repo.iterdir() if p.is_file()}
+            self.assertEqual(before_files, after_files)
+            self.assertFalse((repo / "reports").exists())
+            self.assertTrue((out_dir / "jp.m3u").is_file())
+            self.assertEqual((out_dir / "jp.m3u").read_text(), (out_dir / "playlist.m3u").read_text())
+            status = json.loads((out_dir / "status.json").read_text())
+            self.assertEqual(status["subscription_url"], update.subscription_url())
+            self.assertEqual(status["primary_channel_count"], 2)
+            self.assertEqual(status["total_stream_count"], 2)
 
 
 if __name__ == "__main__":

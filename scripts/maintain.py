@@ -36,8 +36,7 @@ HIGH_RISK_RELAYS = (
 )
 
 
-def load_channels():
-    data = json.loads((ROOT / "channels.json").read_text())
+def validate_channels_data(data):
     seen = set()
     for c in data["channels"]:
         if c["id"] in seen:
@@ -52,26 +51,51 @@ def load_channels():
     return data
 
 
-def build(check=False):
-    data = load_channels()
+def load_channels(channels_path=None):
+    target = Path(channels_path) if channels_path else (ROOT / "channels.json")
+    return validate_channels_data(json.loads(target.read_text(encoding="utf-8")))
+
+
+def render_m3u(data):
+    validate_channels_data(data)
     lines = ["#EXTM3U", "# Personal curated playlist. See README.md for validation and limitations."]
     for c in data["channels"]:
         lines.extend([
             f'#EXTINF:-1 tvg-id="{c["id"]}" tvg-name="{c["name"]}" '
             f'group-title="{c["group"]}",{c["name"]}', c["url"],
         ])
-    text = "\n".join(lines) + "\n"
-    path = ROOT / "playlist.m3u"
+    return "\n".join(lines) + "\n"
+
+
+def atomic_write_text(path, text):
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", dir=str(target.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        os.chmod(tmp_name, 0o644)
+        os.replace(tmp_name, target)
+    except Exception:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+        raise
+
+
+def build(check=False, channels_path=None, output_path=None):
+    data = load_channels(channels_path)
+    text = render_m3u(data)
+    path = Path(output_path) if output_path else (ROOT / "playlist.m3u")
     if check:
-        if not path.exists() or path.read_text() != text:
+        if not path.exists() or path.read_text(encoding="utf-8") != text:
             raise ValueError("playlist.m3u 与 channels.json 不一致，请运行 build")
     else:
-        path.write_text(text)
+        atomic_write_text(path, text)
     print(f"精选列表：{len(data['channels'])} 条线路")
 
 
 def opener():
-    # 不继承 Mac 的其他代理，避免把其他出口误当作 Home。
+    # 不继承宿主机的全局系统代理，显式由 IPTV_HTTP_PROXY 指定探测出口。
     proxy = os.environ.get("IPTV_HTTP_PROXY")
     return urllib.request.build_opener(urllib.request.ProxyHandler(
         {"http": proxy, "https": proxy} if proxy else {}))
@@ -100,7 +124,7 @@ def parse_m3u(text):
 
 
 def source_coverage(body):
-    text = body.decode() if isinstance(body, bytes) else body
+    text = body.decode(errors="replace") if isinstance(body, bytes) else body
     rows = parse_m3u(text)
     coverage = {
         name: sum(bool(re.search(pattern, row["name"], re.I)) for row in rows)
@@ -117,18 +141,20 @@ def curl_fetch(url, limit=12_000_000):
     curl = shutil.which("curl")
     if not curl:
         raise ValueError("缺少 curl，无法执行基线审计")
-    result = subprocess.run(
-        [curl, "-fsSL", "--connect-timeout", "8", "--max-time", "25",
-         "--max-filesize", str(limit), "-A", "Mozilla/5.0", url],
-        capture_output=True,
-    )
+    cmd = [curl, "-fsSL", "--connect-timeout", "8", "--max-time", "25",
+           "--max-filesize", str(limit), "-A", "Mozilla/5.0"]
+    source_proxy = os.environ.get("IPTV_SOURCE_HTTP_PROXY")
+    if source_proxy:
+        cmd.extend(["--proxy", source_proxy])
+    cmd.append(url)
+    result = subprocess.run(cmd, capture_output=True)
     if result.returncode:
         raise ValueError(f"curl 读取失败（退出码 {result.returncode}）")
     return result.stdout, url
 
 
 def audit(site):
-    sources = json.loads((ROOT / "sources.json").read_text())
+    sources = json.loads((ROOT / "sources.json").read_text(encoding="utf-8"))
     results = []
     for source in sources:
         row = {key: source.get(key) for key in ("name", "url", "kind", "enabled", "role")}
@@ -168,14 +194,14 @@ def audit(site):
 
 def discover():
     client, results = opener(), []
-    for source in json.loads((ROOT / "sources.json").read_text()):
+    for source in json.loads((ROOT / "sources.json").read_text(encoding="utf-8")):
         if not source.get("enabled", True):
             continue
         try:
             body, _, _ = fetch(client, source["url"])
             if not body.lstrip().startswith(b"#EXTM3U"):
                 raise ValueError("上游没有返回 M3U")
-            results.append({"source": source["name"], "candidates": parse_m3u(body.decode())})
+            results.append({"source": source["name"], "candidates": parse_m3u(body.decode(errors="replace"))})
         except Exception as e:
             results.append({"source": source["name"], "error": safe_error(e)})
     save_report("candidates.json", results)
@@ -231,7 +257,7 @@ def probe(channel):
             if not body.lstrip().startswith(b"#EXTM3U"):
                 # 部分频道为持续 MPEG-TS；fetch 的有界读取需要单独处理。
                 raise ValueError("不是 HLS 播放列表，持续 TS 流需在清单中标记 transport=mpegts")
-            text = body.decode()
+            text = body.decode(errors="replace")
             links = [x.strip() for x in text.splitlines() if x.strip() and not x.startswith("#")]
             if not links:
                 raise ValueError("空播放列表")
@@ -286,16 +312,16 @@ def probe_ts(channel):
     return row
 
 
-def save_report(name, data):
-    path = ROOT / "reports" / name
-    path.parent.mkdir(exist_ok=True)
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+def save_report(name, data, reports_dir=None):
+    base = Path(reports_dir) if reports_dir else (ROOT / "reports")
+    base.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(base / name, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
 
 
-def check(site):
+def check(site, channels_path=None):
     if site == "home" and not os.environ.get("IPTV_HTTP_PROXY"):
         raise ValueError("Home 检测必须显式设置 IPTV_HTTP_PROXY，不能猜测出口")
-    rows = load_channels()["channels"]
+    rows = load_channels(channels_path)["channels"]
     def one(c):
         # URL 的协议类型由已审阅的清单记录，不从频道名字推断。
         result = probe_ts(c) if c.get("transport") == "mpegts" else probe(c)
@@ -314,15 +340,17 @@ def main():
     parser.add_argument("command", choices=("build", "check", "discover", "audit"))
     parser.add_argument("--verify", action="store_true", help="只检查生成文件一致性")
     parser.add_argument("--site", default="local-unqualified", help="检测地点；home 需显式代理")
+    parser.add_argument("--channels-file", help="指定读取的 channels.json 路径")
+    parser.add_argument("--output", help="指定生成或校验的 M3U 输出路径")
     args = parser.parse_args()
     if args.command == "build":
-        build(args.verify)
+        build(args.verify, channels_path=args.channels_file, output_path=args.output)
     elif args.command == "discover":
         discover()
     elif args.command == "audit":
         return audit(args.site)
     else:
-        return check(args.site)
+        return check(args.site, channels_path=args.channels_file)
     return 0
 
 
