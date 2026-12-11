@@ -2,8 +2,10 @@
 """收集公开上游，自动检查、选源并生成订阅；不需要人工审批。"""
 import argparse
 import concurrent.futures
+import contextlib
 import copy
 import datetime
+import fcntl
 import hashlib
 import json
 import os
@@ -183,11 +185,40 @@ def failure_key(url):
     return hashlib.sha256(url.encode()).hexdigest()
 
 
+@contextlib.contextmanager
+def update_lock(state_root):
+    root = Path(state_root)
+    root.mkdir(parents=True, exist_ok=True)
+    lock_path = root / ".update.lock"
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
 def select(data, rows, state, policy):
     if not any(row["ok"] for row in rows):
         raise ValueError("全部线路检查失败，保留上一版订阅，本次不发布")
     old = {c["url"]: c for c in data["channels"]}
-    failures = {}
+    prev_failures = dict(state.get("failures") or {})
+    rows_by_url = {r["url"]: r for r in rows}
+
+    next_failures = {}
+    for url in old:
+        key = failure_key(url)
+        probed = rows_by_url.get(url)
+        if probed is not None and probed.get("ok"):
+            continue
+        next_failures[key] = prev_failures.get(key, 0) + 1
+    for r in rows:
+        if r.get("ok"):
+            next_failures.pop(failure_key(r["url"]), None)
+
     selected = []
     for target in policy["channels"]:
         pool = [r for r in rows if r["id"] == target["id"] and r["ok"]]
@@ -209,14 +240,19 @@ def select(data, rows, state, policy):
                 break
         # 单次偶发故障保留原线路；有可用替代时立即换源，无需等待。
         if not picks:
-            for row in rows:
-                if row["id"] != target["id"] or row["url"] not in old:
+            incumbent_urls = [
+                c["url"] for c in data["channels"]
+                if c["id"].split(".backup")[0] == target["id"]
+            ]
+            for url in incumbent_urls:
+                if any(family(p["url"]) == family(url) for p in picks):
                     continue
-                key = failure_key(row["url"])
-                count = state.get("failures", {}).get(key, 0) + 1
+                key = failure_key(url)
+                count = next_failures.get(key, 1)
                 if count < policy["remove_after_failures"]:
-                    failures[key] = count
-                    picks.append(copy.deepcopy(old[row["url"]]))
+                    picks.append(copy.deepcopy(old[url]))
+                if len(picks) == 2:
+                    break
         for i, row in enumerate(picks):
             row["id"] = target["id"] + (".backup" if i else "")
             row["name"] = target["name"] + (" 备用" if i else "")
@@ -224,10 +260,14 @@ def select(data, rows, state, policy):
             selected.append(row)
     if not selected:
         raise ValueError("本次没有可发布线路，保留上一版订阅")
-    result = dict(data, channels=selected,
+    pruned_candidates = [
+        c for c in data.get("candidates", [])
+        if next_failures.get(failure_key(c.get("url", "")), 0) < policy["remove_after_failures"]
+    ]
+    result = dict(data, channels=selected, candidates=pruned_candidates,
                   missing=[t["name"] for t in policy["channels"]
                            if not any(c["id"] == t["id"] for c in selected)])
-    return result, {"failures": failures}
+    return result, {"failures": next_failures}
 
 
 def channel_table(data):
@@ -310,57 +350,59 @@ def update(site, dry_run=False, state_dir=None, output_dir=None):
             and policy["remove_after_failures"] >= 1 and 1 <= policy["workers"] <= 8):
         raise ValueError("自动更新策略参数无效")
 
-    seed_data = load("channels.json")
-    if external_mode:
-        live_data = load("channels.json", default=None, base=state_root)
-        data = merge_seed_candidates(live_data, seed_data) if live_data else copy.deepcopy(seed_data)
-    else:
-        data = seed_data
-    state = load("automation-state.json", {"failures": {}}, base=state_root)
-
-    candidates, sources = collect(data, policy)
-    with concurrent.futures.ThreadPoolExecutor(max_workers=policy["workers"]) as pool:
-        rows = list(pool.map(lambda r: confirm(r, policy), candidates))
-    checked_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
-    report = {"checked_at": checked_at, "site": site, "sources": sources,
-              "results": rows, "dry_run": dry_run, "external_mode": external_mode}
-    try:
-        result, state = select(data, rows, state, policy)
-    except ValueError as error:
-        report.update(published=False, error=str(error))
-        maintain.save_report("update.json", report, reports_dir=reports_dir)
-        raise
-
-    readme = None
-    if not external_mode:
-        readme = (ROOT / "README.md").read_text(encoding="utf-8")
-        start, end = "<!-- CHANNELS:START -->", "<!-- CHANNELS:END -->"
-        if readme.count(start) != 1 or readme.count(end) != 1:
-            raise ValueError("README 缺少唯一频道表生成标记")
-        readme = readme.split(start)[0] + start + "\n" + channel_table(result) + "\n" + end + readme.split(end)[1]
-
-    report.update(published=not dry_run, selected=result["channels"], missing=result["missing"],
-                  playable=sum(r["ok"] for r in rows), tested=len(rows))
-    maintain.save_report("update.json", report, reports_dir=reports_dir)
-
-    if not dry_run:
-        state_root.mkdir(parents=True, exist_ok=True)
-        for name, value in (("channels.json", result), ("automation-state.json", state)):
-            maintain.atomic_write_text(
-                state_root / name,
-                json.dumps(value, ensure_ascii=False, indent=2) + "\n",
-            )
+    lock_ctx = contextlib.nullcontext() if dry_run else update_lock(state_root)
+    with lock_ctx:
+        seed_data = load("channels.json")
         if external_mode:
-            publish_edge_outputs(output_dir, checked_at, site, result, rows, sources)
-            maintain.build(
-                check=True,
-                channels_path=state_root / "channels.json",
-                output_path=Path(output_dir) / "jp.m3u",
-            )
+            live_data = load("channels.json", default=None, base=state_root)
+            data = merge_seed_candidates(live_data, seed_data) if live_data else copy.deepcopy(seed_data)
         else:
-            maintain.atomic_write_text(ROOT / "README.md", readme)
-            maintain.build()
-            maintain.build(check=True)
+            data = seed_data
+        state = load("automation-state.json", {"failures": {}}, base=state_root)
+
+        candidates, sources = collect(data, policy)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=policy["workers"]) as pool:
+            rows = list(pool.map(lambda r: confirm(r, policy), candidates))
+        checked_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        report = {"checked_at": checked_at, "site": site, "sources": sources,
+                  "results": rows, "dry_run": dry_run, "external_mode": external_mode}
+        try:
+            result, state = select(data, rows, state, policy)
+        except ValueError as error:
+            report.update(published=False, error=str(error))
+            maintain.save_report("update.json", report, reports_dir=reports_dir)
+            raise
+
+        readme = None
+        if not external_mode:
+            readme = (ROOT / "README.md").read_text(encoding="utf-8")
+            start, end = "<!-- CHANNELS:START -->", "<!-- CHANNELS:END -->"
+            if readme.count(start) != 1 or readme.count(end) != 1:
+                raise ValueError("README 缺少唯一频道表生成标记")
+            readme = readme.split(start)[0] + start + "\n" + channel_table(result) + "\n" + end + readme.split(end)[1]
+
+        report.update(published=not dry_run, selected=result["channels"], missing=result["missing"],
+                      playable=sum(r["ok"] for r in rows), tested=len(rows))
+        maintain.save_report("update.json", report, reports_dir=reports_dir)
+
+        if not dry_run:
+            state_root.mkdir(parents=True, exist_ok=True)
+            for name, value in (("channels.json", result), ("automation-state.json", state)):
+                maintain.atomic_write_text(
+                    state_root / name,
+                    json.dumps(value, ensure_ascii=False, indent=2) + "\n",
+                )
+            if external_mode:
+                publish_edge_outputs(output_dir, checked_at, site, result, rows, sources)
+                maintain.build(
+                    check=True,
+                    channels_path=state_root / "channels.json",
+                    output_path=Path(output_dir) / "jp.m3u",
+                )
+            else:
+                maintain.atomic_write_text(ROOT / "README.md", readme)
+                maintain.build()
+                maintain.build(check=True)
     print(f'检测 {len(rows)} 条候选，{report["playable"]} 条可用，选出 {len(result["channels"])} 条订阅线路', flush=True)
     return report
 

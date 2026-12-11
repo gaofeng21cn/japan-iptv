@@ -52,6 +52,40 @@ class Selection(unittest.TestCase):
         self.assertEqual(state, {"failures": {}})
         self.assertEqual(recovered["missing"], [])
 
+    def test_partial_incumbent_failure_tracks_per_url_streak_and_bounds_fallback_backups(self):
+        multi_data = {
+            "channels": [
+                {"id": "TBS.jp", "name": "TBS", "group": "日本地上波", "url": "https://dead-a.test/tbs", "transport": "hls"},
+                {"id": "TBS.jp.backup", "name": "TBS 备用", "group": "备用", "url": "https://good-b.test/tbs", "transport": "hls"},
+            ],
+            "candidates": [
+                {"id": "TBS.jp", "name": "TBS", "url": "https://dead-a.test/tbs", "transport": "hls"},
+            ],
+        }
+        # Run 1: dead-a fails while sibling good-b succeeds -> dead-a failure streak must still increment to 1
+        r1_rows = [
+            row("https://dead-a.test/tbs", False, True),
+            row("https://good-b.test/tbs", True, True),
+        ]
+        sel1, st1 = update.select(multi_data, r1_rows, {}, self.policy)
+        dead_key = update.failure_key("https://dead-a.test/tbs")
+        self.assertEqual(st1["failures"].get(dead_key), 1)
+        self.assertEqual([c["url"] for c in sel1["channels"]], ["https://good-b.test/tbs"])
+
+        # If dead-a remained in incumbent pool and fails a second time while NHK succeeds, streak reaches 2 and prunes candidate
+        r2_rows = [
+            row("https://dead-a.test/tbs", False, True),
+            row("https://good-b.test/tbs", False, True),
+            row("https://nhk.test/live", True, False, channel="NHK.jp"),
+        ]
+        sel2, st2 = update.select(multi_data, r2_rows, st1, self.policy)
+        self.assertEqual(st2["failures"].get(dead_key), 2)
+        self.assertEqual(sel2["candidates"], [])
+        # Only good-b (count=1 < 2) survives grace retention for TBS; dead-a (count=2) is evicted
+        tbs_urls = [c["url"] for c in sel2["channels"] if c["id"].startswith("TBS.jp")]
+        self.assertEqual(tbs_urls, ["https://good-b.test/tbs"])
+        maintain.validate_channels_data(sel2)
+
     def test_all_failed_preserves_input(self):
         before = copy.deepcopy(self.data)
         with self.assertRaises(ValueError):
