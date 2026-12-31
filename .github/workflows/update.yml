@@ -5,7 +5,7 @@ permissions:
   contents: read
 concurrency:
   group: playlist-diagnostic
-  cancel-in-progress: true
+  cancel-in-progress: false
 jobs:
   diagnostic:
     runs-on: ubuntu-24.04-arm
