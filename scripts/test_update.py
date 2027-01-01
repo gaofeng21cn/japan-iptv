@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 import threading
 import unittest
+import urllib.parse
 from contextlib import redirect_stdout
 from unittest.mock import patch
 
@@ -137,6 +138,36 @@ class Selection(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "必须同时指定"):
             update.update("fixture", state_dir="/tmp/only-state")
 
+    def test_valid_url_rejects_credentials_and_ssrf(self):
+        for bad in (
+            "http://:secret@example.com/live.m3u8",
+            "http://127.0.0.1/live.m3u8",
+            "http://169.254.169.254/latest/meta-data/",
+            "file:///etc/passwd",
+        ):
+            with self.subTest(url=bad):
+                self.assertFalse(update.valid_url(bad))
+        self.assertTrue(update.valid_url("https://good-b.test/tbs"))
+
+    def test_unprobed_incumbent_preserves_prev_failures(self):
+        multi_data = {
+            "channels": [
+                {"id": "TBS.jp", "name": "TBS", "group": "日本地上波", "url": "https://unprobed-fresh.test/tbs", "transport": "hls"},
+                {"id": "TBS.jp.backup", "name": "TBS 备用", "group": "备用", "url": "https://unprobed-prev1.test/tbs", "transport": "hls"},
+            ],
+            "candidates": [],
+        }
+        prev_state = {"failures": {update.failure_key("https://unprobed-prev1.test/tbs"): 1}}
+        # Only NHK is probed; neither TBS incumbent is in rows.
+        _, next_state = update.select(
+            multi_data,
+            [row("https://nhk.test/live", True, False, channel="NHK.jp")],
+            prev_state,
+            self.policy,
+        )
+        self.assertNotIn(update.failure_key("https://unprobed-fresh.test/tbs"), next_state["failures"])
+        self.assertEqual(next_state["failures"].get(update.failure_key("https://unprobed-prev1.test/tbs")), 1)
+
 
 class EndToEnd(unittest.TestCase):
     @classmethod
@@ -197,7 +228,17 @@ class EndToEnd(unittest.TestCase):
                 {"name": "disabled", "url": "http://127.0.0.1:1/list", "enabled": False}]))
             (root / "channels.json").write_text(json.dumps({"channels": [], "candidates": []}))
             (root / "README.md").write_text("Before\n<!-- CHANNELS:START -->\n<!-- CHANNELS:END -->\nAfter\n")
+            port = self.server.server_port
+            real_validate = maintain.validate_public_url
+
+            def allow_fixture(url, *, require_dns=False):
+                parsed = urllib.parse.urlsplit(url)
+                if parsed.scheme == "http" and parsed.hostname == "127.0.0.1" and parsed.port == port:
+                    return parsed
+                return real_validate(url, require_dns=require_dns)
+
             with patch.object(update, "ROOT", root), patch.object(maintain, "ROOT", root), \
+                 patch.object(maintain, "validate_public_url", side_effect=allow_fixture), \
                  patch.dict("os.environ", {"IPTV_HTTP_PROXY": ""}), redirect_stdout(io.StringIO()):
                 dry = update.update("fixture", dry_run=True)
                 self.assertEqual(dry["playable"], 2)
@@ -233,7 +274,17 @@ class EndToEnd(unittest.TestCase):
             (repo / "README.md").write_text("Immutable README\n")
             before_files = {p.name: p.read_bytes() for p in repo.iterdir() if p.is_file()}
 
+            port = self.server.server_port
+            real_validate = maintain.validate_public_url
+
+            def allow_fixture(url, *, require_dns=False):
+                parsed = urllib.parse.urlsplit(url)
+                if parsed.scheme == "http" and parsed.hostname == "127.0.0.1" and parsed.port == port:
+                    return parsed
+                return real_validate(url, require_dns=require_dns)
+
             with patch.object(update, "ROOT", repo), patch.object(maintain, "ROOT", repo), \
+                 patch.object(maintain, "validate_public_url", side_effect=allow_fixture), \
                  patch.dict("os.environ", {"IPTV_HTTP_PROXY": ""}), redirect_stdout(io.StringIO()):
                 update.update("opl-hub-hk-jp", state_dir=state_dir, output_dir=out_dir)
 

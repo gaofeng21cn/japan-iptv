@@ -4,14 +4,17 @@ import argparse
 import collections
 import concurrent.futures
 import datetime
+import ipaddress
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import socket
 import subprocess
 import tempfile
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -36,6 +39,79 @@ HIGH_RISK_RELAYS = (
 )
 
 
+MAX_REDIRECTS = 3
+
+
+def _is_disallowed_ip(addr):
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    return (
+        addr.is_loopback
+        or addr.is_private
+        or addr.is_link_local
+        or addr.is_multicast
+        or addr.is_unspecified
+        or addr.is_reserved
+        or not addr.is_global
+    )
+
+
+def validate_public_url(url, *, require_dns=False):
+    if any(ch in url for ch in ("\r", "\n", '"')):
+        raise ValueError("URL 含无效控制字符")
+    u = urllib.parse.urlsplit(url)
+    if u.scheme not in ("http", "https") or not u.hostname:
+        raise ValueError("地址必须是有效的 HTTP(S) URL")
+    if u.username is not None or u.password is not None:
+        raise ValueError("地址不得包含登录凭据")
+    host = u.hostname.rstrip(".").lower()
+    if host == "localhost" or host.endswith(".localhost"):
+        raise ValueError("拒绝访问环回或本地主机地址")
+    # Check standard IPv4/IPv6 literals as well as integer/octal/hex IPv4 forms.
+    literal_addr = None
+    try:
+        literal_addr = ipaddress.ip_address(host)
+    except ValueError:
+        try:
+            literal_addr = ipaddress.IPv4Address(socket.inet_aton(host))
+        except OSError:
+            literal_addr = None
+    if literal_addr is not None:
+        if _is_disallowed_ip(literal_addr):
+            raise ValueError("拒绝访问内网、环回、链路本地或保留 IP 地址")
+        return u
+    port = u.port or (443 if u.scheme == "https" else 80)
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        if require_dns:
+            raise ValueError("无法解析目标主机地址") from exc
+        return u
+    for info in infos:
+        raw_ip = info[4][0].split("%", 1)[0]
+        try:
+            resolved = ipaddress.ip_address(raw_ip)
+        except ValueError as exc:
+            raise ValueError("目标主机解析出无效 IP 地址") from exc
+        if _is_disallowed_ip(resolved):
+            raise ValueError("拒绝访问解析到内网或保留地址的主机")
+    return u
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        validate_public_url(newurl, require_dns=True)
+        redirects = getattr(req, "_iptv_redirects", 0)
+        if redirects >= MAX_REDIRECTS:
+            raise urllib.error.HTTPError(
+                req.full_url, code, "重定向次数超过上限", headers, fp
+            )
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is not None:
+            new_req._iptv_redirects = redirects + 1
+        return new_req
+
+
 def validate_channels_data(data):
     seen = set()
     for c in data["channels"]:
@@ -43,8 +119,9 @@ def validate_channels_data(data):
             raise ValueError("重复频道 ID：" + c["id"])
         seen.add(c["id"])
         u = urllib.parse.urlsplit(c["url"])
-        if u.scheme not in ("http", "https") or not u.hostname or u.username:
+        if u.scheme not in ("http", "https") or not u.hostname or u.username is not None or u.password is not None:
             raise ValueError("频道地址必须是没有登录凭据的 HTTP(S) URL")
+        validate_public_url(c["url"], require_dns=False)
         for key in ("name", "group", "id", "url"):
             if any(ch in c[key] for ch in ("\r", "\n", '"')):
                 raise ValueError("频道字段含无效控制字符")
@@ -97,13 +174,24 @@ def build(check=False, channels_path=None, output_path=None):
 
 
 def opener():
-    # 不继承宿主机的全局系统代理，显式由 IPTV_HTTP_PROXY 指定探测出口。
+    # 不继承宿主机的全局系统代理，仅注册 HTTP(S) 处理器以阻断 file/ftp/data 等协议。
     proxy = os.environ.get("IPTV_HTTP_PROXY")
-    return urllib.request.build_opener(urllib.request.ProxyHandler(
-        {"http": proxy, "https": proxy} if proxy else {}))
+    director = urllib.request.OpenerDirector()
+    for handler in (
+        urllib.request.ProxyHandler({"http": proxy, "https": proxy} if proxy else {}),
+        urllib.request.UnknownHandler(),
+        urllib.request.HTTPHandler(),
+        urllib.request.HTTPSHandler(),
+        urllib.request.HTTPDefaultErrorHandler(),
+        _SafeRedirectHandler(),
+        urllib.request.HTTPErrorProcessor(),
+    ):
+        director.add_handler(handler)
+    return director
 
 
 def fetch(client, url, limit=8_000_000):
+    validate_public_url(url, require_dns=True)
     started = time.monotonic()
     request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
     with client.open(request, timeout=15) as r:
@@ -140,15 +228,17 @@ def source_coverage(body):
 
 
 def curl_fetch(url, limit=12_000_000):
+    validate_public_url(url, require_dns=True)
     curl = shutil.which("curl")
     if not curl:
         raise ValueError("缺少 curl，无法执行基线审计")
-    cmd = [curl, "-fsSL", "--connect-timeout", "8", "--max-time", "25",
+    cmd = [curl, "-fsSL", "--proto", "=http,https", "--proto-redir", "=http,https",
+           "--max-redirs", str(MAX_REDIRECTS), "--connect-timeout", "8", "--max-time", "25",
            "--max-filesize", str(limit), "-A", "Mozilla/5.0"]
     source_proxy = os.environ.get("IPTV_SOURCE_HTTP_PROXY")
     if source_proxy:
         cmd.extend(["--proxy", source_proxy])
-    cmd.append(url)
+    cmd.extend(["--", url])
     result = subprocess.run(cmd, capture_output=True)
     if result.returncode:
         raise ValueError(f"curl 读取失败（退出码 {result.returncode}）")
@@ -299,6 +389,7 @@ def probe(channel):
 def probe_ts(channel):
     row = {"id": channel["id"], "name": channel["name"], "ok": False}
     try:
+        validate_public_url(channel["url"], require_dns=True)
         client = opener()
         req = urllib.request.Request(channel["url"], headers={"User-Agent": "Mozilla/5.0"})
         started = time.monotonic()
