@@ -2,9 +2,14 @@ import http.server
 import io
 import json
 from pathlib import Path
+import socket
+import subprocess
 import tempfile
 import threading
 import unittest
+import urllib.error
+import urllib.parse
+import urllib.request
 from contextlib import redirect_stdout
 from unittest.mock import patch
 import maintain
@@ -43,9 +48,19 @@ class PlaybackFailures(unittest.TestCase):
         cls.thread.join()
 
     def probe(self, path):
-        with patch.dict('os.environ', {'IPTV_HTTP_PROXY': ''}):
+        port = self.server.server_port
+        real_validate = maintain.validate_public_url
+
+        def allow_fixture(url, *, require_dns=False):
+            parsed = urllib.parse.urlsplit(url)
+            if parsed.scheme == 'http' and parsed.hostname == '127.0.0.1' and parsed.port == port:
+                return parsed
+            return real_validate(url, require_dns=require_dns)
+
+        with patch.dict('os.environ', {'IPTV_HTTP_PROXY': ''}), \
+             patch.object(maintain, 'validate_public_url', side_effect=allow_fixture):
             return maintain.probe({'id': 'fixture', 'name': 'fixture',
-                                   'url': f'http://127.0.0.1:{self.server.server_port}/{path}'})
+                                   'url': f'http://127.0.0.1:{port}/{path}'})
 
     def test_master_200_child_403_is_not_playable(self):
         result = self.probe('master.m3u8')
@@ -93,6 +108,85 @@ class PlaybackFailures(unittest.TestCase):
             report = json.loads((root / 'reports' / 'baseline-audit.json').read_text())
             self.assertTrue(report['sources'][0]['ok'])
             self.assertIn('not playback', report['scope'])
+
+
+class UrlSecurityTests(unittest.TestCase):
+    def test_rejects_empty_username_password_and_credentials(self):
+        for bad in (
+            'http://:secret@example.com/live.m3u8',
+            'https://user:pass@example.com/live.m3u8',
+            'http://user@example.com/live.m3u8',
+        ):
+            with self.subTest(url=bad):
+                with self.assertRaises(ValueError):
+                    maintain.validate_channels_data({'channels': [{'id': 'c1', 'name': 'C1', 'group': 'G', 'url': bad}]})
+
+    def test_rejects_private_loopback_metadata_and_non_http_schemes(self):
+        for bad in (
+            'http://127.0.0.1/live.m3u8',
+            'http://169.254.169.254/latest/meta-data/',
+            'http://10.0.0.1/live.m3u8',
+            'http://172.16.0.1/live.m3u8',
+            'http://192.168.1.1/live.m3u8',
+            'http://0.0.0.0/live.m3u8',
+            'http://224.0.0.1/live.m3u8',
+            'http://240.0.0.1/live.m3u8',
+            'http://[::1]/live.m3u8',
+            'http://[::ffff:127.0.0.1]/live.m3u8',
+            'http://2130706433/live.m3u8',
+            'http://localhost/live.m3u8',
+            'file:///etc/passwd',
+            'ftp://example.com/live.m3u8',
+        ):
+            with self.subTest(url=bad):
+                with self.assertRaises(ValueError):
+                    maintain.validate_public_url(bad, require_dns=False)
+                with self.assertRaises(ValueError):
+                    maintain.validate_channels_data({'channels': [{'id': 'c1', 'name': 'C1', 'group': 'G', 'url': bad}]})
+
+    def test_rejects_dns_resolving_to_private_or_metadata_ip(self):
+        for ip in ('127.0.0.1', '169.254.169.254', '10.1.2.3'):
+            fake_info = [(socket.AF_INET, socket.SOCK_STREAM, 6, '', (ip, 80))]
+            with self.subTest(ip=ip), patch.object(maintain.socket, 'getaddrinfo', return_value=fake_info):
+                with self.assertRaises(ValueError):
+                    maintain.validate_public_url('http://rebind.example/live.m3u8', require_dns=True)
+                with self.assertRaises(ValueError):
+                    maintain.validate_channels_data({
+                        'channels': [{'id': 'c1', 'name': 'C1', 'group': 'G', 'url': 'http://rebind.example/live.m3u8'}]
+                    })
+
+    def test_opener_blocks_file_and_ftp_and_redirect_to_internal_or_file(self):
+        client = maintain.opener()
+        for scheme_url in ('file:///etc/passwd', 'ftp://example.com/test'):
+            with self.assertRaises(urllib.error.URLError):
+                client.open(scheme_url, timeout=5)
+
+        handler = maintain._SafeRedirectHandler()
+        req = urllib.request.Request('https://public.example/live.m3u8')
+        for bad_target in ('file:///etc/passwd', 'http://127.0.0.1/secret', 'http://169.254.169.254/'):
+            with self.subTest(target=bad_target):
+                with self.assertRaises(ValueError):
+                    handler.redirect_request(req, None, 302, 'Found', {}, bad_target)
+
+    def test_curl_fetch_sets_proto_max_redirs_and_separator(self):
+        fake_info = [(socket.AF_INET, socket.SOCK_STREAM, 6, '', ('93.184.216.34', 443))]
+        captured = {}
+
+        def fake_run(cmd, capture_output=True):
+            captured['cmd'] = cmd
+            return subprocess.CompletedProcess(cmd, 0, stdout=b'#EXTM3U\n', stderr=b'')
+
+        with patch.object(maintain.socket, 'getaddrinfo', return_value=fake_info), \
+             patch.object(maintain.shutil, 'which', return_value='/usr/bin/curl'), \
+             patch.object(maintain.subprocess, 'run', side_effect=fake_run):
+            body, _ = maintain.curl_fetch('https://example.com/list.m3u')
+        self.assertEqual(body, b'#EXTM3U\n')
+        cmd = captured['cmd']
+        self.assertIn('--proto', cmd)
+        self.assertEqual(cmd[cmd.index('--proto') + 1], '=http,https')
+        self.assertIn('--max-redirs', cmd)
+        self.assertEqual(cmd[cmd.index('--max-redirs') + 1], '3')
+        self.assertEqual(cmd[-2:], ['--', 'https://example.com/list.m3u'])
 
 
 if __name__ == '__main__':

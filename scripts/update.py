@@ -60,9 +60,11 @@ def identify(row, targets):
 
 
 def valid_url(url):
-    u = urllib.parse.urlsplit(url)
-    return (u.scheme in ("http", "https") and bool(u.hostname)
-            and u.username is None and not any(c in url for c in '\r\n"'))
+    try:
+        maintain.validate_public_url(url, require_dns=False)
+        return True
+    except ValueError:
+        return False
 
 
 def family(url):
@@ -142,6 +144,7 @@ def probe_auto(row):
         result["transport"] = "hls"
     else:
         # 小段读取识别协议，避免对持续 TS 使用读取完整响应的方法。
+        maintain.validate_public_url(row["url"], require_dns=True)
         req = urllib.request.Request(row["url"], headers={"User-Agent": "Mozilla/5.0"})
         with maintain.opener().open(req, timeout=15) as response:
             start = response.read(4096)
@@ -212,7 +215,11 @@ def select(data, rows, state, policy):
     for url in old:
         key = failure_key(url)
         probed = rows_by_url.get(url)
-        if probed is not None and probed.get("ok"):
+        if probed is None:
+            if key in prev_failures:
+                next_failures[key] = prev_failures[key]
+            continue
+        if probed.get("ok"):
             continue
         next_failures[key] = prev_failures.get(key, 0) + 1
     for r in rows:
@@ -248,7 +255,7 @@ def select(data, rows, state, policy):
                 if any(family(p["url"]) == family(url) for p in picks):
                     continue
                 key = failure_key(url)
-                count = next_failures.get(key, 1)
+                count = next_failures.get(key, 0)
                 if count < policy["remove_after_failures"]:
                     picks.append(copy.deepcopy(old[url]))
                 if len(picks) == 2:
